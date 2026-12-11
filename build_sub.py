@@ -1,27 +1,39 @@
 
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 """
-Собирает подписку для Incy из публичных списков + 2 группы автоподбора.
+Unlock Sub Generator
+
+Собирает подписку для Incy:
+- 2 группы автоподбора;
+- отдельные серверы;
+- без протокола Trojan;
+- без некорректных и рекламных названий.
 
 Запуск:
     python3 build_sub.py
 
-Опционально:
+Дополнительно:
     XRAY=/path/to/xray python3 build_sub.py
-
-XRAY дополнительно проверяет формат конфигураций.
 """
 
 import base64
+import ipaddress
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import unicodedata
-import urllib.request
 import urllib.parse as up
+import urllib.request
 
+
+# ============================================================
+# ИСТОЧНИКИ
+# ============================================================
 
 SOURCES = {
     'aetris_black': (
@@ -126,10 +138,16 @@ QUALITY = [
 ]
 
 
+# ============================================================
+# НАСТРОЙКИ
+# ============================================================
+
 AUTO_SIZE = 50
 LIST_SIZE = 200
 
 PROBE_URL = 'https://www.gstatic.com/generate_204'
+
+OUTPUT_FILE = 'unlock-incy-sub.json'
 
 OK_SS = {
     'aes-128-gcm',
@@ -144,143 +162,180 @@ OK_SS = {
     'none'
 }
 
-# Trojan намеренно отсутствует.
+# Trojan оставлен здесь только для обнаружения и подсчёта.
+# В подписку он никогда не попадёт.
 SCHEMES = (
     'vless://',
     'vmess://',
+    'trojan://',
     'ss://'
 )
 
 
-# Реклама и мусор, которые удаляются из названий.
+# ============================================================
+# ФИЛЬТРАЦИЯ НАЗВАНИЙ
+# ============================================================
+
+BLOCKED_NAMES = (
+    'segaro',
+    'seg aro',
+    'сегаро',
+    'эщкерия',
+    'подписка не работает',
+    'subscription not working',
+    'subscription does not work',
+)
+
 AD_RE = re.compile(
     r'(AetrisVPN|LimeVPN|LimeHi|@\w+|HardVPN|RKP|Kizyak|Morph|'
     r'V2ray|AutoAiVPN|getmyvpn|'
-    r'\[BL\]|\[WL\]|Сервер\s*\d+|Server\s*\d+|FREE|free|vpn|VPN|'
+    r'\[BL\]|\[WL\]|FREE|free|vpn|VPN|'
     r'channel|Channel|bypass|Bypass|configs?|Configs?)',
     re.I
 )
-
 
 FLAG_RE = re.compile(
     r'^([\U0001F1E0-\U0001F1FF]{2})\s*'
 )
 
 
-# Нежелательные названия.
-# NFKC позволяет обнаруживать в том числе полноширинные буквы.
-BLOCKED_NAMES = re.compile(
-    r'segaro|'
-    r'trojan|'
-    r'эщкерия|'
-    r'подписка\s+не\s+работает',
-    re.IGNORECASE
-)
-
-
-def normalize_server_name(name):
+def normalize_text(value):
     """
-    Нормализует Unicode и пробелы.
-    Например, полноширинное ＳＥＧＡＲＯ превращается в SEGARO.
+    Нормализация Unicode.
+    Например, полноширинные ＳＥＧＡＲＯ превращаются в SEGARO.
     """
 
-    name = unicodedata.normalize('NFKC', str(name or ''))
-    name = re.sub(r'\s+', ' ', name)
-
-    return name.strip()
-
-
-def is_blocked_server(p):
-    """
-    Проверяет протокол и название сервера.
-    Trojan удаляется независимо от его названия.
-    """
-
-    if p.get('proto', '').lower() == 'trojan':
-        return True
-
-    name = normalize_server_name(p.get('name', ''))
-
-    return bool(BLOCKED_NAMES.search(name))
+    value = unicodedata.normalize('NFKC', str(value or ''))
+    value = value.replace('\u200b', '')
+    value = value.replace('\ufeff', '')
+    return value.strip()
 
 
-def b64dec(s):
-    s = s.strip().replace('-', '+').replace('_', '/')
-    s += '=' * (-len(s) % 4)
+def is_blocked_name(name):
+    normalized = normalize_text(name).casefold()
 
-    return base64.b64decode(s).decode('utf-8', 'ignore')
+    compact = re.sub(r'[\s_\-]+', '', normalized)
+
+    for blocked in BLOCKED_NAMES:
+        blocked_normalized = normalize_text(blocked).casefold()
+        blocked_compact = re.sub(
+            r'[\s_\-]+',
+            '',
+            blocked_normalized
+        )
+
+        if blocked_normalized in normalized:
+            return True
+
+        if blocked_compact and blocked_compact in compact:
+            return True
+
+    return False
+
+
+# ============================================================
+# BASE64 И ЗАГРУЗКА
+# ============================================================
+
+def b64dec(value):
+    value = value.strip().replace('-', '+').replace('_', '/')
+    value += '=' * (-len(value) % 4)
+
+    return base64.b64decode(value).decode(
+        'utf-8',
+        'ignore'
+    )
 
 
 def fetch(url):
-    req = urllib.request.Request(
+    request = urllib.request.Request(
         url,
-        headers={'User-Agent': 'Mozilla/5.0'}
+        headers={
+            'User-Agent': 'Mozilla/5.0'
+        }
     )
 
-    return urllib.request.urlopen(
-        req,
-        timeout=60
-    ).read().decode('utf-8', 'ignore')
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read().decode(
+            'utf-8',
+            'ignore'
+        )
 
 
 def links_from(raw):
-    t = raw.strip()
+    text = raw.strip()
 
-    if re.fullmatch(r'[A-Za-z0-9+/=_\-\s]+', t[:200] or ' '):
+    if re.fullmatch(
+        r'[A-Za-z0-9+/=_\-\s]+',
+        text[:200] or ' '
+    ):
         try:
-            t = b64dec(t)
+            text = b64dec(text)
         except Exception:
             pass
 
-    return [
-        line.strip()
-        for line in t.replace('\r', '').split('\n')
-        if line.strip().startswith(SCHEMES)
-    ]
+    result = []
 
+    for line in text.replace('\r', '').split('\n'):
+        line = line.strip()
+
+        if line.startswith(SCHEMES):
+            result.append(line)
+
+    return result
+
+
+# ============================================================
+# РАЗБОР КОНФИГУРАЦИЙ
+# ============================================================
 
 def parse(link):
     try:
         if link.startswith('vmess://'):
-            j = json.loads(b64dec(link[8:]))
+            data = json.loads(b64dec(link[8:]))
 
             return {
                 'proto': 'vmess',
-                'host': j['add'],
-                'port': int(j['port']),
-                'id': j['id'],
-                'j': j,
+                'host': data['add'],
+                'port': int(data['port']),
+                'id': data['id'],
+                'j': data,
                 'q': {},
-                'name': j.get('ps', '')
+                'name': data.get('ps', '')
             }
 
-        u = up.urlsplit(link)
+        parsed_url = up.urlsplit(link)
 
-        q = {
-            k: v[0]
-            for k, v in up.parse_qs(u.query).items()
+        query = {
+            key: values[0]
+            for key, values in up.parse_qs(
+                parsed_url.query
+            ).items()
         }
 
-        name = up.unquote(u.fragment)
+        name = normalize_text(
+            up.unquote(parsed_url.fragment)
+        )
 
-        if u.scheme == 'ss':
+        if parsed_url.scheme == 'ss':
             body = link[5:].split('#')[0]
 
             if '@' in body:
-                ui, hp = body.rsplit('@', 1)
+                user_info, host_port = body.rsplit('@', 1)
 
                 try:
-                    mp = b64dec(ui)
+                    decoded = b64dec(user_info)
                 except Exception:
-                    mp = up.unquote(ui)
+                    decoded = up.unquote(user_info)
 
             else:
-                mp, hp = b64dec(
+                decoded, host_port = b64dec(
                     body.split('?')[0]
                 ).rsplit('@', 1)
 
-            method, pw = mp.split(':', 1)
-            host, port = hp.split('?')[0].rsplit(':', 1)
+            method, password = decoded.split(':', 1)
+
+            host, port = host_port.split('?')[0].rsplit(':', 1)
 
             if method not in OK_SS:
                 return None
@@ -290,27 +345,20 @@ def parse(link):
                 'host': host.strip('[]'),
                 'port': int(port),
                 'method': method,
-                'pw': pw,
-                'q': q,
+                'pw': password,
+                'q': query,
                 'name': name
             }
 
-        if not u.hostname or not u.port:
-            return None
-
-        # Trojan здесь также не принимается.
-        if u.scheme.lower() == 'trojan':
-            return None
-
-        if u.scheme.lower() not in ('vless',):
+        if not parsed_url.hostname or not parsed_url.port:
             return None
 
         return {
-            'proto': u.scheme.lower(),
-            'host': u.hostname,
-            'port': u.port,
-            'id': up.unquote(u.username or ''),
-            'q': q,
+            'proto': parsed_url.scheme.lower(),
+            'host': parsed_url.hostname,
+            'port': parsed_url.port,
+            'id': up.unquote(parsed_url.username or ''),
+            'q': query,
             'name': name
         }
 
@@ -318,120 +366,176 @@ def parse(link):
         return None
 
 
-def stream(p):
-    q = p.get('q', {})
+# ============================================================
+# ПРОВЕРКА И ФИЛЬТРАЦИЯ СЕРВЕРОВ
+# ============================================================
 
-    net = q.get('type', 'tcp') or 'tcp'
-    net = {
+def valid_server(p):
+    if not p:
+        return False
+
+    # Полностью запрещаем Trojan.
+    if p.get('proto') == 'trojan':
+        return False
+
+    if p.get('proto') not in ('vless', 'vmess', 'ss'):
+        return False
+
+    if not p.get('host'):
+        return False
+
+    try:
+        port = int(p.get('port', 0))
+    except (TypeError, ValueError):
+        return False
+
+    if not 1 <= port <= 65535:
+        return False
+
+    if is_blocked_name(p.get('name', '')):
+        return False
+
+    return True
+
+
+# ============================================================
+# STREAM SETTINGS
+# ============================================================
+
+def stream(p):
+    query = p.get('q', {})
+
+    network = query.get('type', 'tcp') or 'tcp'
+    network = {
         'raw': 'tcp',
         'h2': 'http'
-    }.get(net, net)
+    }.get(network, network)
 
-    sec = q.get('security', 'none') or 'none'
+    security = query.get('security', 'none') or 'none'
 
-    s = {
-        'network': net,
-        'security': sec
+    settings = {
+        'network': network,
+        'security': security
     }
 
-    if sec == 'tls':
-        t = {
+    if security == 'tls':
+        tls = {
             'serverName': (
-                q.get('sni')
-                or q.get('host')
+                query.get('sni')
+                or query.get('host')
                 or p['host']
             ),
             'allowInsecure': (
-                q.get('allowInsecure') in ('1', 'true')
-                or q.get('insecure') in ('1', 'true')
+                query.get('allowInsecure') in ('1', 'true')
+                or query.get('insecure') in ('1', 'true')
             )
         }
 
-        if q.get('fp'):
-            t['fingerprint'] = q['fp']
+        if query.get('fp'):
+            tls['fingerprint'] = query['fp']
 
-        if q.get('alpn'):
-            t['alpn'] = up.unquote(q['alpn']).split(',')
+        if query.get('alpn'):
+            tls['alpn'] = up.unquote(
+                query['alpn']
+            ).split(',')
 
-        s['tlsSettings'] = t
+        settings['tlsSettings'] = tls
 
-    elif sec == 'reality':
-        s['realitySettings'] = {
-            'serverName': q.get('sni', ''),
-            'fingerprint': q.get('fp', 'chrome'),
-            'publicKey': q.get('pbk', ''),
-            'shortId': q.get('sid', ''),
-            'spiderX': up.unquote(q.get('spx', ''))
+    elif security == 'reality':
+        settings['realitySettings'] = {
+            'serverName': query.get('sni', ''),
+            'fingerprint': query.get('fp', 'chrome'),
+            'publicKey': query.get('pbk', ''),
+            'shortId': query.get('sid', ''),
+            'spiderX': up.unquote(
+                query.get('spx', '')
+            )
         }
 
-    if net == 'ws':
-        s['wsSettings'] = {
-            'path': up.unquote(q.get('path', '/')),
+    if network == 'ws':
+        settings['wsSettings'] = {
+            'path': up.unquote(
+                query.get('path', '/')
+            ),
             'headers': (
-                {'Host': q['host']}
-                if q.get('host')
+                {'Host': query['host']}
+                if query.get('host')
                 else {}
             )
         }
 
-    elif net == 'grpc':
-        s['grpcSettings'] = {
+    elif network == 'grpc':
+        settings['grpcSettings'] = {
             'serviceName': up.unquote(
-                q.get('serviceName', '')
+                query.get('serviceName', '')
             ),
-            'multiMode': q.get('mode') == 'multi'
+            'multiMode': query.get('mode') == 'multi'
         }
 
-    elif net in ('xhttp', 'splithttp'):
-        s['network'] = 'xhttp'
-
-        s['xhttpSettings'] = {
-            'path': up.unquote(q.get('path', '/')),
-            'host': q.get('host', ''),
-            'mode': q.get('mode', 'auto')
+    elif network in ('xhttp', 'splithttp'):
+        settings['network'] = 'xhttp'
+        settings['xhttpSettings'] = {
+            'path': up.unquote(
+                query.get('path', '/')
+            ),
+            'host': query.get('host', ''),
+            'mode': query.get('mode', 'auto')
         }
 
-    elif net == 'httpupgrade':
-        s['httpupgradeSettings'] = {
-            'path': up.unquote(q.get('path', '/')),
-            'host': q.get('host', '')
+    elif network == 'httpupgrade':
+        settings['httpupgradeSettings'] = {
+            'path': up.unquote(
+                query.get('path', '/')
+            ),
+            'host': query.get('host', '')
         }
 
-    elif net == 'tcp' and q.get('headerType') == 'http':
-        s['tcpSettings'] = {
+    elif network == 'tcp' and query.get('headerType') == 'http':
+        settings['tcpSettings'] = {
             'header': {
                 'type': 'http',
                 'request': {
                     'path': [
-                        up.unquote(q.get('path', '/'))
+                        up.unquote(
+                            query.get('path', '/')
+                        )
                     ],
                     'headers': {
-                        'Host': [q.get('host', '')]
+                        'Host': [
+                            query.get('host', '')
+                        ]
                     }
                 }
             }
         }
 
-    return s
+    return settings
 
+
+# ============================================================
+# OUTBOUND
+# ============================================================
 
 def outbound(p, tag):
-    pr = p['proto']
-    q = p.get('q', {})
+    protocol = p['proto']
+    query = p.get('q', {})
 
-    if pr == 'trojan':
+    # Дополнительная защита от Trojan.
+    if protocol == 'trojan':
         raise ValueError(
-            'Trojan запрещён и не должен попадать в подписку'
+            'Trojan запрещён и не может попасть в подписку'
         )
 
-    if pr == 'vless':
-        u = {
+    if protocol == 'vless':
+        user = {
             'id': p['id'],
-            'encryption': q.get('encryption', 'none') or 'none'
+            'encryption': (
+                query.get('encryption', 'none') or 'none'
+            )
         }
 
-        if q.get('flow'):
-            u['flow'] = q['flow']
+        if query.get('flow'):
+            user['flow'] = query['flow']
 
         return {
             'tag': tag,
@@ -441,14 +545,14 @@ def outbound(p, tag):
                     {
                         'address': p['host'],
                         'port': p['port'],
-                        'users': [u]
+                        'users': [user]
                     }
                 ]
             },
             'streamSettings': stream(p)
         }
 
-    if pr == 'ss':
+    if protocol == 'ss':
         return {
             'tag': tag,
             'protocol': 'shadowsocks',
@@ -467,27 +571,30 @@ def outbound(p, tag):
             }
         }
 
-    if pr == 'vmess':
-        j = p['j']
+    if protocol == 'vmess':
+        data = p['j']
 
-        qq = {
-            'type': j.get('net', 'tcp'),
+        query_data = {
+            'type': data.get('net', 'tcp'),
             'security': (
                 'tls'
-                if j.get('tls') in ('tls', True)
+                if data.get('tls') in ('tls', True)
                 else 'none'
             ),
-            'sni': j.get('sni') or j.get('host', ''),
-            'host': j.get('host', ''),
-            'path': j.get('path', '/'),
-            'serviceName': j.get('path', '')
+            'sni': (
+                data.get('sni')
+                or data.get('host', '')
+            ),
+            'host': data.get('host', ''),
+            'path': data.get('path', '/'),
+            'serviceName': data.get('path', '')
         }
 
-        if j.get('alpn'):
-            qq['alpn'] = j['alpn']
+        if data.get('alpn'):
+            query_data['alpn'] = data['alpn']
 
-        if j.get('fp'):
-            qq['fp'] = j['fp']
+        if data.get('fp'):
+            query_data['fp'] = data['fp']
 
         return {
             'tag': tag,
@@ -501,10 +608,11 @@ def outbound(p, tag):
                             {
                                 'id': p['id'],
                                 'alterId': int(
-                                    j.get('aid', 0) or 0
+                                    data.get('aid', 0) or 0
                                 ),
                                 'security': (
-                                    j.get('scy', 'auto') or 'auto'
+                                    data.get('scy', 'auto')
+                                    or 'auto'
                                 )
                             }
                         ]
@@ -512,124 +620,130 @@ def outbound(p, tag):
                 ]
             },
             'streamSettings': stream(
-                dict(p, q=qq)
+                dict(p, q=query_data)
             )
         }
 
     raise ValueError(
-        f'Неподдерживаемый протокол: {pr}'
+        f'Неподдерживаемый протокол: {protocol}'
     )
 
 
+# ============================================================
+# ДЕДУПЛИКАЦИЯ
+# ============================================================
+
 def key(p):
-    q = p.get('q', {})
+    query = p.get('q', {})
 
     return (
         p['proto'],
         p['host'].lower(),
         p['port'],
         p.get('id') or p.get('pw'),
-        q.get('sni', ''),
-        q.get('pbk', ''),
-        q.get('type', ''),
-        q.get('path', '')
+        query.get('sni', ''),
+        query.get('pbk', ''),
+        query.get('type', ''),
+        query.get('path', '')
     )
 
 
-def collect():
-    """
-    Собирает серверы из всех источников.
-    Удаляет Trojan и нежелательные названия до дедупликации.
-    """
+# ============================================================
+# СБОР СЕРВЕРОВ
+# ============================================================
 
+def collect():
     seen = {}
 
-    total_trojan = 0
-    total_bad_names = 0
+    removed_trojan = 0
+    removed_names = 0
+    removed_invalid = 0
 
-    for name, (url, wl) in SOURCES.items():
+    for source_name, (url, whitelist) in SOURCES.items():
+
         try:
-            ls = links_from(fetch(url))
+            links = links_from(fetch(url))
 
-        except Exception as e:
+        except Exception as error:
             print(
-                '!!',
-                name,
-                e,
+                f'!! {source_name}: {error}',
                 file=sys.stderr
             )
             continue
 
-        n = 0
-        removed_trojan = 0
-        removed_names = 0
+        accepted = 0
 
-        for link in ls:
-            p = parse(link)
+        for link in links:
+            parsed = parse(link)
 
-            if not p:
+            if not parsed:
+                removed_invalid += 1
                 continue
 
-            if p.get('proto', '').lower() == 'trojan':
+            if parsed.get('proto') == 'trojan':
                 removed_trojan += 1
-                total_trojan += 1
                 continue
 
-            if is_blocked_server(p):
+            if is_blocked_name(parsed.get('name', '')):
                 removed_names += 1
-                total_bad_names += 1
                 continue
 
-            n += 1
-            k = key(p)
+            if not valid_server(parsed):
+                removed_invalid += 1
+                continue
 
-            if k in seen:
-                seen[k]['srcs'].add(name)
-                seen[k]['wl'] |= bool(wl)
+            accepted += 1
+
+            server_key = key(parsed)
+
+            if server_key in seen:
+                seen[server_key]['srcs'].add(source_name)
+                seen[server_key]['wl'] |= bool(whitelist)
 
             else:
-                p['srcs'] = {name}
-                p['wl'] = bool(wl)
-
-                seen[k] = p
+                parsed['srcs'] = {source_name}
+                parsed['wl'] = bool(whitelist)
+                seen[server_key] = parsed
 
         print(
-            f'{name}: оставлено {n}, '
-            f'Trojan удалено {removed_trojan}, '
-            f'по названию удалено {removed_names}',
+            f'{source_name}: {accepted} серверов',
             file=sys.stderr
         )
 
     print(
-        f'Всего удалено Trojan: {total_trojan}',
+        f'Удалено Trojan: {removed_trojan}',
         file=sys.stderr
     )
 
     print(
-        f'Всего удалено по названиям: {total_bad_names}',
+        f'Удалено запрещённых названий: {removed_names}',
+        file=sys.stderr
+    )
+
+    print(
+        f'Удалено некорректных конфигураций: {removed_invalid}',
         file=sys.stderr
     )
 
     return list(seen.values())
 
 
-def rank(p):
-    """
-    Приоритет серверов:
-    VLESS Reality > VLESS TLS > VMess > Shadowsocks.
-    """
+# ============================================================
+# РАНЖИРОВАНИЕ
+# ============================================================
 
-    q = p.get('q', {})
+def rank(p):
+    query = p.get('q', {})
 
     base = {
         'vless': 0,
-        'vmess': 2,
-        'ss': 3
+        'vmess': 3,
+        'ss': 4
     }.get(p['proto'], 10)
 
     if (
         p['proto'] == 'vless'
-        and q.get('security') != 'reality'
+        and query.get('security') != 'reality'
     ):
         base += 1
 
@@ -638,40 +752,53 @@ def rank(p):
 
 def pick(nodes, size):
     """
-    Берём лучшие узлы из разных источников по кругу,
-    чтобы пул не зависел от одного списка.
+    Выбирает лучшие серверы из разных источников по очереди.
     """
 
     buckets = {}
 
-    for p in nodes:
-        src = min(
-            p['srcs'],
-            key=lambda s: QUALITY.index(s)
+    for server in nodes:
+        if not valid_server(server):
+            continue
+
+        source = min(
+            server['srcs'],
+            key=lambda item: (
+                QUALITY.index(item)
+                if item in QUALITY
+                else len(QUALITY)
+            )
         )
 
-        buckets.setdefault(src, []).append(p)
+        buckets.setdefault(source, []).append(server)
 
     for bucket in buckets.values():
         bucket.sort(key=rank)
 
     order = [
-        s for s in QUALITY
-        if s in buckets
+        source
+        for source in QUALITY
+        if source in buckets
     ]
 
-    out = []
+    result = []
 
-    while (
-        len(out) < size
-        and any(buckets[s] for s in order)
+    while len(result) < size and any(
+        buckets[source]
+        for source in order
     ):
-        for s in order:
-            if buckets[s] and len(out) < size:
-                out.append(buckets[s].pop(0))
+        for source in order:
+            if buckets[source] and len(result) < size:
+                result.append(
+                    buckets[source].pop(0)
+                )
 
-    return out
+    return result
 
+
+# ============================================================
+# INBOUNDS И ROUTING
+# ============================================================
 
 PRIVATE = [
     '10.0.0.0/8',
@@ -691,7 +818,7 @@ def inbounds():
             'port': 10808,
             'settings': {
                 'udp': True
-            },
+          },
             'sniffing': {
                 'enabled': True,
                 'destOverride': [
@@ -707,42 +834,60 @@ def inbounds():
             'listen': '127.0.0.1',
             'port': 10809
         }
-    ]
+]
 
+# ============================================================
+# АВТОПОДБОР
+# ============================================================
 
 def auto_cfg(title, group):
-    """
-    Создаёт конфигурацию автоподбора.
-    """
+
+    if not group:
+        raise ValueError(
+            f'Нельзя создать пустой автоподбор: {title}'
+        )
+
+    if any(not valid_server(server) for server in group):
+        raise ValueError(
+            f'В автоподборе обнаружен запрещённый сервер: {title}'
+        )
 
     tags = [
         f'p{i:03d}'
         for i in range(len(group))
     ]
 
-    outs = [
-        outbound(p, tag)
-        for p, tag in zip(group, tags)
+    outbounds = [
+        outbound(server, tag)
+        for server, tag in zip(group, tags)
     ]
 
     return {
         'remarks': title,
+
         'log': {
             'loglevel': 'warning'
         },
+
         'inbounds': inbounds(),
-        'outbounds': outs + [
-            {
-                'tag': 'direct',
-                'protocol': 'freedom'
-            },
-            {
-                'tag': 'block',
-                'protocol': 'blackhole'
-            }
-        ],
+
+        'outbounds': (
+            outbounds
+            + [
+                {
+                    'tag': 'direct',
+                    'protocol': 'freedom'
+                },
+                {
+                    'tag': 'block',
+                    'protocol': 'blackhole'
+                }
+            ]
+        ),
+
         'routing': {
             'domainStrategy': 'IPIfNonMatch',
+
             'rules': [
                 {
                     'type': 'field',
@@ -755,6 +900,7 @@ def auto_cfg(title, group):
                     'balancerTag': 'auto'
                 }
             ],
+
             'balancers': [
                 {
                     'tag': 'auto',
@@ -765,8 +911,10 @@ def auto_cfg(title, group):
                 }
             ]
         },
+
         'burstObservatory': {
             'subjectSelector': tags,
+
             'pingConfig': {
                 'destination': PROBE_URL,
                 'connectivity': PROBE_URL,
@@ -775,24 +923,39 @@ def auto_cfg(title, group):
                 'timeout': '5s'
             }
         },
+
         'stats': {}
     }
 
 
-def single_cfg(title, p):
+# ============================================================
+# ОТДЕЛЬНЫЙ СЕРВЕР
+# ============================================================
+
+def single_cfg(title, server):
+
+    if not valid_server(server):
+        raise ValueError(
+            'Попытка добавить запрещённый сервер'
+        )
+
     return {
         'remarks': title,
+
         'log': {
             'loglevel': 'warning'
         },
+
         'inbounds': inbounds(),
+
         'outbounds': [
-            outbound(p, 'proxy'),
+            outbound(server, 'proxy'),
             {
                 'tag': 'direct',
                 'protocol': 'freedom'
             }
         ],
+
         'routing': {
             'rules': [
                 {
@@ -810,22 +973,28 @@ def single_cfg(title, p):
     }
 
 
-def title_of(p, idx=0):
-    """
-    Создаёт аккуратные названия серверов.
-    """
+# ============================================================
+# НАЗВАНИЯ СЕРВЕРОВ
+# ============================================================
 
-    raw = normalize_server_name(
-        p.get('name', '')
+def title_of(server, index=0):
+
+    raw = normalize_text(
+        server.get('name', '')
     )
+
+    if is_blocked_name(raw):
+        raise ValueError(
+            f'Запрещённое название сервера: {raw}'
+        )
 
     flag = ''
 
-    m = FLAG_RE.match(raw)
+    match = FLAG_RE.match(raw)
 
-    if m:
-        flag = m.group(1) + ' '
-        raw = raw[m.end():]
+    if match:
+        flag = match.group(1) + ' '
+        raw = raw[match.end():]
 
     clean = AD_RE.sub(' ', raw)
 
@@ -843,7 +1012,7 @@ def title_of(p, idx=0):
 
     if (
         len(clean) < 3
-        or clean.lower() in (
+        or clean.casefold() in (
             'server',
             'сервер',
             'node',
@@ -851,34 +1020,341 @@ def title_of(p, idx=0):
             'unknown'
         )
     ):
-        clean = f'Server {idx:03d}'
+        clean = f'Server {index:03d}'
 
     clean = clean[:28]
 
-    prefix = '🏳' if p.get('wl') else '🏴'
+    prefix = '🏳' if server.get('wl') else '🏴'
 
     return f'{prefix} {flag}{clean}'.strip()
 
 
-def xray_ok(cfgs, xray):
+# ============================================================
+# XRAY VALIDATION
+# ============================================================
+
+def xray_ok(configs, xray):
     """
-    Выкидывает конфиги, которые Xray не принимает.
+    Проверяет конфигурации через Xray.
     Это проверка формата, а не доступности сервера.
     """
 
     good = []
 
-    for c in cfgs:
-        fn = '/tmp/_t.json'
+    for config in configs:
 
-        with open(fn, 'w', encoding='utf-8') as f:
-            json.dump(c, f)
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            suffix='.json',
+            delete=False
+        ) as file:
+            json.dump(
+                config,
+                file,
+                ensure_ascii=False
+            )
+            filename = file.name
 
-        r = subprocess.run(
-            [
-                xray,
-                'run',
-                '-test',
-                '-c',
-                fn
-  
+        try:
+            result = subprocess.run(
+                [
+                    xray,
+                    'run',
+                    '-test',
+                    '-c',
+                    filename
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30
+            )
+
+            if result.returncode == 0:
+                good.append(config)
+
+            else:
+                print(
+                    'Xray отклонил конфигурацию:',
+                    result.stderr[-500:],
+                    file=sys.stderr
+                )
+
+        except Exception as error:
+            print(
+                f'Ошибка проверки Xray: {error}',
+                file=sys.stderr
+            )
+
+        finally:
+            try:
+                os.unlink(filename)
+            except OSError:
+                pass
+
+    return good
+
+
+# ============================================================
+# ПРОВЕРКА ГОТОВОЙ ПОДПИСКИ
+# ============================================================
+
+def validate_output(configs):
+
+    if len(configs) < 3:
+        raise ValueError(
+            'Подписка содержит слишком мало элементов'
+        )
+
+    for config in configs:
+
+        remarks = normalize_text(
+            config.get('remarks', '')
+        )
+
+        if is_blocked_name(remarks):
+            raise ValueError(
+                f'Запрещённое название в подписке: {remarks}'
+            )
+
+        for item in config.get('outbounds', []):
+
+            protocol = item.get('protocol', '').lower()
+
+            if protocol == 'trojan':
+                raise ValueError(
+                    'В итоговой подписке обнаружен Trojan'
+                )
+
+            if protocol not in (
+                'vless',
+                'vmess',
+                'shadowsocks',
+                'freedom',
+                'blackhole'
+            ):
+                raise ValueError(
+                    f'Неизвестный протокол: {protocol}'
+                )
+
+
+# ============================================================
+# ОСНОВНАЯ ФУНКЦИЯ
+# ============================================================
+
+def main():
+
+    print(
+        'Начинаю сбор серверов Unlock...',
+        file=sys.stderr
+    )
+
+    nodes = collect()
+
+    print(
+        f'Уникальных серверов после фильтрации: {len(nodes)}',
+        file=sys.stderr
+    )
+
+    if len(nodes) < LIST_SIZE:
+        raise SystemExit(
+            'Недостаточно серверов после фильтрации. '
+            'Старый JSON не будет изменён.'
+        )
+
+    xray = os.environ.get('XRAY')
+
+    def valid_with_xray(server):
+        if not valid_server(server):
+            return False
+
+        if not xray:
+            return True
+
+        config = single_cfg('test', server)
+
+        return bool(
+            xray_ok([config], xray)
+        )
+
+    whitelist_nodes = [
+        server
+        for server in nodes
+        if server.get('wl')
+    ]
+
+    ordinary_nodes = [
+        server
+        for server in nodes
+        if not server.get('wl')
+    ]
+
+    group_whitelist = pick(
+        whitelist_nodes,
+        AUTO_SIZE * 2
+    )
+
+    group_ordinary = pick(
+        ordinary_nodes,
+        AUTO_SIZE * 2
+    )
+
+    if xray:
+        group_whitelist = [
+            server
+            for server in group_whitelist
+            if valid_with_xray(server)
+        ]
+
+        group_ordinary = [
+            server
+            for server in group_ordinary
+            if valid_with_xray(server)
+        ]
+
+    group_whitelist = group_whitelist[:AUTO_SIZE]
+    group_ordinary = group_ordinary[:AUTO_SIZE]
+
+    if not group_whitelist:
+        raise SystemExit(
+            'Нет подходящих серверов для автоподбора белых списков. '
+            'Старый JSON сохранён.'
+        )
+
+    if not group_ordinary:
+        raise SystemExit(
+            'Нет подходящих обычных серверов для автоподбора. '
+            'Старый JSON сохранён.'
+        )
+
+    print(
+        f'Автоподбор белых списков: {len(group_whitelist)}',
+        file=sys.stderr
+    )
+
+    print(
+        f'Автоподбор обычных серверов: {len(group_ordinary)}',
+        file=sys.stderr
+    )
+
+    output = [
+        auto_cfg(
+            f'🚀 Автоподбор · белые списки ({len(group_whitelist)})',
+            group_whitelist
+        ),
+
+        auto_cfg(
+            f'🚀 Автоподбор · обычный ({len(group_ordinary)})',
+            group_ordinary
+        )
+    ]
+
+    used = {
+        id(server)
+        for server in (
+            group_whitelist + group_ordinary
+        )
+    }
+
+    listed = list(
+        group_whitelist + group_ordinary
+    )
+
+    remaining = [
+        server
+        for server in nodes
+        if id(server) not in used
+    ]
+
+    candidates = pick(
+        remaining,
+        LIST_SIZE * 2
+    )
+
+    for server in candidates:
+
+        if len(listed) >= LIST_SIZE:
+            break
+
+        if valid_with_xray(server):
+            listed.append(server)
+
+    for index, server in enumerate(listed, start=1):
+
+        output.append(
+            single_cfg(
+                title_of(server, index),
+                server
+            )
+        )
+
+    validate_output(output)
+
+    serialized = json.dumps(
+        output,
+        ensure_ascii=False,
+        separators=(',', ':')
+    )
+
+    # Проверяем корректность JSON.
+    json.loads(serialized)
+
+    # Сначала временный файл, затем безопасная замена.
+    temporary_file = OUTPUT_FILE + '.tmp'
+
+    try:
+        with open(
+            temporary_file,
+            'w',
+            encoding='utf-8'
+        ) as file:
+            file.write(serialized)
+
+        os.replace(
+            temporary_file,
+            OUTPUT_FILE
+        )
+
+    finally:
+        if os.path.exists(temporary_file):
+            os.remove(temporary_file)
+
+    print(
+        f'Готово: {len(output)} элементов',
+        file=sys.stderr
+    )
+
+    print(
+        'Автоподборов: 2',
+        file=sys.stderr
+    )
+
+    print(
+        f'Отдельных серверов: {len(output) - 2}',
+        file=sys.stderr
+    )
+
+    print(
+        'Trojan в итоговой подписке: 0',
+        file=sys.stderr
+    )
+
+
+if __name__ == '__main__':
+    try:
+        main()
+
+    except KeyboardInterrupt:
+        print(
+            'Сборка отменена.',
+            file=sys.stderr
+        )
+        sys.exit(1)
+
+    except Exception as error:
+        print(
+            f'ОШИБКА СБОРКИ: {error}',
+            file=sys.stderr
+        )
+        sys.exit(1)
+    
