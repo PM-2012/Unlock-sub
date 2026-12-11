@@ -35,6 +35,15 @@ OK_SS = {'aes-128-gcm','aes-256-gcm','chacha20-poly1305','chacha20-ietf-poly1305
          '2022-blake3-aes-128-gcm','2022-blake3-aes-256-gcm','2022-blake3-chacha20-poly1305','none'}
 SCHEMES = ('vless://','vmess://','trojan://','ss://')
 
+# Реклама и мусор, который вычищаем из названий
+AD_RE = re.compile(
+    r'(AetrisVPN|LimeVPN|LimeHi|@\w+|HardVPN|RKP|Kizyak|Morph|V2ray|AutoAiVPN|getmyvpn|'
+    r'\[BL\]|\[WL\]|Сервер\s*\d+|Server\s*\d+|FREE|free|vpn|VPN|'
+    r'channel|Channel|bypass|Bypass|configs?|Configs?)',
+    re.I
+)
+FLAG_RE = re.compile(r'^([\U0001F1E0-\U0001F1FF]{2})\s*')
+
 def b64dec(s):
     s = s.strip().replace('-','+').replace('_','/'); s += '='*(-len(s)%4)
     return base64.b64decode(s).decode('utf-8','ignore')
@@ -152,8 +161,9 @@ def inbounds():
             {'tag':'http-in','protocol':'http','listen':'127.0.0.1','port':10809}]
 
 def auto_cfg(title, group):
-    outs = [outbound(p, f'p{i:03d}') for i, p in enumerate(group)]
-    tags = ['p']
+    # Явный список тегов — Incy лучше понимает, чем короткий prefix "p"
+    tags = [f'p{i:03d}' for i in range(len(group))]
+    outs = [outbound(p, tag) for p, tag in zip(group, tags)]
     return {'remarks': title, 'log': {'loglevel':'warning'}, 'inbounds': inbounds(),
             'outbounds': outs + [{'tag':'direct','protocol':'freedom'}, {'tag':'block','protocol':'blackhole'}],
             'routing': {'domainStrategy':'IPIfNonMatch',
@@ -161,7 +171,8 @@ def auto_cfg(title, group):
                                   {'type':'field','network':'tcp,udp','balancerTag':'auto'}],
                         'balancers': [{'tag':'auto','selector':tags,'strategy':{'type':'leastPing'}}]},
             'burstObservatory': {'subjectSelector': tags,
-                                 'pingConfig': {'destination':PROBE_URL,'connectivity':'','interval':'3m','sampling':2,'timeout':'6s'}},
+                                 'pingConfig': {'destination':PROBE_URL,'connectivity':PROBE_URL,
+                                                'interval':'1m','sampling':2,'timeout':'5s'}},
             'stats': {}}
 
 def single_cfg(title, p):
@@ -169,9 +180,25 @@ def single_cfg(title, p):
             'outbounds': [outbound(p,'proxy'), {'tag':'direct','protocol':'freedom'}],
             'routing': {'rules': [{'type':'field','ip':PRIVATE,'outboundTag':'direct'}, {'type':'field','network':'tcp,udp','outboundTag':'proxy'}]}}
 
-def title_of(p):
-    n = re.sub(r'\s+', ' ', p['name']).strip()[:38] or p['host']
-    return f"{'🏳' if p['wl'] else '🏴'} {n}"
+def title_of(p, idx=0):
+    """Чистые названия без рекламы других VPN."""
+    raw = re.sub(r'\s+', ' ', (p.get('name') or '')).strip()
+    flag = ''
+    m = FLAG_RE.match(raw)
+    if m:
+        flag = m.group(1) + ' '
+        raw = raw[m.end():]
+    # убираем рекламу
+    clean = AD_RE.sub(' ', raw)
+    clean = re.sub(r'[|•·\-_/\\]+', ' ', clean)
+    clean = re.sub(r'\s+', ' ', clean).strip(' .,-')
+    # если почти ничего не осталось — делаем нейтральное имя
+    if len(clean) < 3 or clean.lower() in ('server', 'сервер', 'node', 'proxy'):
+        clean = f"Server {idx:03d}"
+    else:
+        clean = clean[:28]
+    prefix = '🏳' if p.get('wl') else '🏴'
+    return f"{prefix} {flag}{clean}".strip()
 
 def xray_ok(cfgs, xray):
     """выкидывает конфиги, которые xray не принимает (проверка формата, не живости!)"""
@@ -199,7 +226,7 @@ def main():
     for p in pick([p for p in nodes if id(p) not in used], LIST_SIZE * 2):
         if len(listed) >= LIST_SIZE: break
         if valid(p): listed.append(p)
-    out += [single_cfg(title_of(p), p) for p in listed]
+    out += [single_cfg(title_of(p, i+1), p) for i, p in enumerate(listed)]
     open('unlock-incy-sub.json','w',encoding='utf-8').write(json.dumps(out, ensure_ascii=False, separators=(',',':')))
     print(f'готово: {len(out)} элементов (2 автоподбора + {len(out)-2} серверов)', file=sys.stderr)
 main()
