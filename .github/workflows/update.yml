@@ -1,1 +1,26 @@
+name: Update subscription
 
+on:
+  schedule:
+    - cron: "17 * * * *" # каждый час, на 17-й минуте
+  workflow_dispatch: # кнопка «Run workflow» для ручного запуска
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build subscription
+        run: python3 build_sub.py
+      - name: Commit if changed
+        run: |
+          git config user.name "sub-bot"
+          git config user.email "sub-bot@users.noreply.github.com"
+          git add unlock-incy-sub.json
+          git diff --cached --quiet || (git commit -m "Update subscription" && git push)
