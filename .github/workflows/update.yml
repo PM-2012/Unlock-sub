@@ -1,9 +1,10 @@
+
 name: Update subscription
 
 on:
   schedule:
-    - cron: "17 * * * *" # каждый час, на 17-й минуте
-  workflow_dispatch: # кнопка «Run workflow» для ручного запуска
+    - cron: "17 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -11,16 +12,36 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Install Xray Core
+        run: |
+          set -e
+          XRAY_VERSION=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest | python3 -c "import sys,json; print(json.load(sys.stdin)['tag_name'])")
+          echo "Installing Xray $XRAY_VERSION"
+          curl -fsSL "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VERSION}/Xray-linux-64.zip" -o xray.zip
+          unzip -o xray.zip xray
+          sudo install -m 755 xray /usr/local/bin/xray
+          xray version
+
       - name: Build subscription
         run: python3 build_sub.py
+
       - name: Commit if changed
         run: |
           git config user.name "sub-bot"
           git config user.email "sub-bot@users.noreply.github.com"
-          git add unlock-incy-sub.json
-          git diff --cached --quiet || (git commit -m "Update subscription" && git push)
+          git add unlock-incy-sub.json subscription-info.txt
+          git diff --cached --quiet || (
+            git commit -m "Update subscription" &&
+            git push
+          )
