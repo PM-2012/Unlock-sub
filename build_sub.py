@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Unlock Sub Generator for Incy / Happ.
-Собирает компактную подписку Xray JSON:
-- два автоподбора: белые списки и обычные серверы;
-- только VLESS / VMess / Shadowsocks (Trojan намеренно исключён);
-- удаление дублей и мёртвых TCP endpoint;
-- геолокация IP и флаги стран;
-- отбор по TCP latency и разнообразию источников;
-- Xray burstObservatory + leastPing для runtime-автоподбора.
-Важно: TCP latency — предварительный фильтр, не гарантия VPN-handshake.
+Subscription builder for Incy / Happ.
+Builds Xray JSON profiles from public feeds, verifies each candidate by running
+Xray and making HTTPS requests through its local SOCKS5 inbound.
+
+IMPORTANT:
+GitHub Actions verifies from GitHub's network, NOT from Beeline.
+A successful CI check is not a guarantee of availability on a mobile operator.
 """
 
 import base64
@@ -18,89 +16,59 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
+import ssl
+import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse as urlparse
 import urllib.request
 
-# ----------------------------- SOURCES -----------------------------
-# Сначала источники с внешней проверкой работоспособности.
-# Все источники публичные, бесплатные GitHub raw feeds.
+# -------------------- SETTINGS --------------------
+
 SOURCES = {
-    "radikal_verified": (
-        "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs_base64.txt",
-        False,
-    ),
-    "mehrtat_live": (
-        "https://raw.githubusercontent.com/mehrtat/vless-collector/main/sub.txt",
-        False,
-    ),
-    "patterniha_checked": (
-        "https://raw.githubusercontent.com/patterniha/Free-Configs/main/configs.txt",
-        False,
-    ),
-    "igareck_reality_wl": (
-        "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
-        True,
-    ),
-    "igareck_cidr_wl": (
-        "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-checked.txt",
-        True,
-    ),
-    "hussaroff_wl": (
-        "https://raw.githubusercontent.com/hussaroff/lte-universal-checked/refs/heads/main/whitelist.txt",
-        True,
-    ),
-    "hardvpn_wl": (
-        "https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/refs/heads/main/vpn-lte/WHITELIST-ALL.txt",
-        True,
-    ),
-    "zieng_wl": (
-        "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
-        True,
-    ),
-    "morph_best": (
-        "https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/best.txt",
-        False,
-    ),
-    "v2ray_tester": (
-        "https://raw.githubusercontent.com/funykaly/V2ray-Tester/refs/heads/main/configs/all_secure.txt",
-        False,
-    ),
+    "radikal": ("https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs_base64.txt", False),
+    "mehrtat": ("https://raw.githubusercontent.com/mehrtat/vless-collector/main/sub.txt", False),
+    "patterniha": ("https://raw.githubusercontent.com/patterniha/Free-Configs/main/configs.txt", False),
+    "igareck_reality_wl": ("https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/Vless-Reality-White-Lists-Rus-Mobile.txt", True),
+    "igareck_cidr_wl": ("https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-CIDR-RU-checked.txt", True),
+    "hussaroff_wl": ("https://raw.githubusercontent.com/hussaroff/lte-universal-checked/refs/heads/main/whitelist.txt", True),
+    "hardvpn_wl": ("https://raw.githubusercontent.com/ksenkovsolo/HardVPN-bypass-WhiteLists-/refs/heads/main/vpn-lte/WHITELIST-ALL.txt", True),
+    "zieng_wl": ("https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt", True),
+    "morpheus": ("https://raw.githubusercontent.com/morpheusadam/v2ray-config/main/subs/bundles/best.txt", False),
+    "v2ray_tester": ("https://raw.githubusercontent.com/funykaly/V2ray-Tester/refs/heads/main/configs/all_secure.txt", False),
 }
 
-SOURCE_ORDER = list(SOURCES)
-AUTO_SIZE = 20             # узлов в каждом автоподборе
-LIST_SIZE = 50             # максимум отдельных серверов
-CONNECT_TIMEOUT = 2.8
-MAX_WORKERS = 48
-FETCH_TIMEOUT = 20
-MAX_SOURCE_BYTES = 8 * 1024 * 1024
+SUBSCRIPTION_NAME = "Subscription"
+SUBSCRIPTION_DESCRIPTION = "Subscription"
 OUTPUT_FILE = "unlock-incy-sub.json"
-SUBSCRIPTION_NAME = "UnlockVPN | Incy / Happ"
-SUBSCRIPTION_DESCRIPTION = (
-    "Бесплатная подписка с автоматическим выбором доступных узлов. "
-    "Включает отдельный автоподбор для белых списков и обычного подключения. "
-    "В каталог попадают только защищённые TLS/REALITY или шифрованные профили."
+INFO_FILE = "subscription-info.txt"
+
+AUTO_SIZE = 20
+MAX_SINGLE_PROFILES = 50
+MAX_CANDIDATES_PER_GROUP = 60
+MAX_WORKERS = 48
+FETCH_TIMEOUT = 18
+CONNECT_TIMEOUT = 3
+XRAY_TIMEOUT = 12
+E2E_TIMEOUT = 5
+XRAY_BIN = os.environ.get("XRAY_BIN", "xray")
+PROBES = (
+    ("www.gstatic.com", "/generate_204"),
+    ("cp.cloudflare.com", "/generate_204"),
 )
-PROBE_URL = "https://www.gstatic.com/generate_204"
 
 SCHEMES = ("vless://", "vmess://", "ss://")
-BLOCKED_NAMES = (
-    "segaro", "seg aro", "сегаро", "эщкерия",
-    "subscription not working", "подписка не работает",
-)
-OK_SS = {
+BLOCKED_WORDS = ("segaro", "seg aro", "эщкерия")
+SS_METHODS = {
     "aes-128-gcm", "aes-256-gcm", "chacha20-poly1305",
     "chacha20-ietf-poly1305", "xchacha20-poly1305",
     "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm",
     "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
-    "none",
 }
 
-# ----------------------------- COUNTRIES -----------------------------
 COUNTRIES = {
     "DE": ("Германия", "🇩🇪"), "NL": ("Нидерланды", "🇳🇱"),
     "US": ("США", "🇺🇸"), "GB": ("Великобритания", "🇬🇧"),
@@ -118,393 +86,323 @@ COUNTRIES = {
     "KZ": ("Казахстан", "🇰🇿"), "UA": ("Украина", "🇺🇦"),
     "RO": ("Румыния", "🇷🇴"), "BG": ("Болгария", "🇧🇬"),
     "GR": ("Греция", "🇬🇷"), "IE": ("Ирландия", "🇮🇪"),
-    "IS": ("Исландия", "🇮🇸"), "LV": ("Латвия", "🇱🇻"),
-    "LT": ("Литва", "🇱🇹"), "EE": ("Эстония", "🇪🇪"),
-    "GE": ("Грузия", "🇬🇪"), "AM": ("Армения", "🇦🇲"),
-    "AZ": ("Азербайджан", "🇦🇿"), "AE": ("ОАЭ", "🇦🇪"),
-    "ID": ("Индонезия", "🇮🇩"), "TH": ("Таиланд", "🇹🇭"),
-    "VN": ("Вьетнам", "🇻🇳"), "MY": ("Малайзия", "🇲🇾"),
-    "MX": ("Мексика", "🇲🇽"), "AR": ("Аргентина", "🇦🇷"),
-    "CL": ("Чили", "🇨🇱"), "ZA": ("ЮАР", "🇿🇦"),
-    "CY": ("Кипр", "🇨🇾"), "LU": ("Люксембург", "🇱🇺"),
-    "DK": ("Дания", "🇩🇰"), "HR": ("Хорватия", "🇭🇷"),
-    "RS": ("Сербия", "🇷🇸"), "SK": ("Словакия", "🇸🇰"),
-    "SI": ("Словения", "🇸🇮"), "HU": ("Венгрия", "🇭🇺"),
-    "IL": ("Израиль", "🇮🇱"), "CN": ("Китай", "🇨🇳"),
-    "TW": ("Тайвань", "🇹🇼"), "MD": ("Молдова", "🇲🇩"),
+    "LV": ("Латвия", "🇱🇻"), "LT": ("Литва", "🇱🇹"),
+    "EE": ("Эстония", "🇪🇪"), "GE": ("Грузия", "🇬🇪"),
+    "AM": ("Армения", "🇦🇲"), "AE": ("ОАЭ", "🇦🇪"),
+    "TH": ("Таиланд", "🇹🇭"), "VN": ("Вьетнам", "🇻🇳"),
+    "MY": ("Малайзия", "🇲🇾"), "CY": ("Кипр", "🇨🇾"),
+    "DK": ("Дания", "🇩🇰"), "RS": ("Сербия", "🇷🇸"),
+    "IL": ("Израиль", "🇮🇱"), "TW": ("Тайвань", "🇹🇼"),
 }
 ALIASES = {
     "germany": "DE", "deutschland": "DE", "netherlands": "NL",
     "holland": "NL", "united states": "US", "usa": "US",
-    "america": "US", "united kingdom": "GB", "england": "GB",
-    "france": "FR", "finland": "FI", "sweden": "SE", "norway": "NO",
-    "poland": "PL", "czech": "CZ", "switzerland": "CH", "austria": "AT",
-    "belgium": "BE", "spain": "ES", "italy": "IT", "portugal": "PT",
-    "turkey": "TR", "japan": "JP", "singapore": "SG", "canada": "CA",
-    "australia": "AU", "russia": "RU", "kazakhstan": "KZ",
-    "ukraine": "UA", "romania": "RO", "bulgaria": "BG", "ireland": "IE",
-    "latvia": "LV", "lithuania": "LT", "estonia": "EE", "georgia": "GE",
-    "uae": "AE", "thailand": "TH", "vietnam": "VN", "malaysia": "MY",
-    "hong kong": "HK", "south korea": "KR", "korea": "KR",
-    "china": "CN", "taiwan": "TW",
+    "united kingdom": "GB", "england": "GB", "france": "FR",
+    "finland": "FI", "sweden": "SE", "norway": "NO",
+    "poland": "PL", "czech": "CZ", "switzerland": "CH",
+    "austria": "AT", "belgium": "BE", "spain": "ES", "italy": "IT",
+    "portugal": "PT", "turkey": "TR", "japan": "JP",
+    "singapore": "SG", "canada": "CA", "australia": "AU",
+    "russia": "RU", "kazakhstan": "KZ", "ukraine": "UA",
+    "romania": "RO", "bulgaria": "BG", "ireland": "IE",
+    "latvia": "LV", "lithuania": "LT", "estonia": "EE",
+    "georgia": "GE", "uae": "AE", "thailand": "TH",
+    "vietnam": "VN", "malaysia": "MY", "hong kong": "HK",
+    "south korea": "KR", "china": "CN", "taiwan": "TW",
 }
 FLAG_RE = re.compile(r"([\U0001F1E6-\U0001F1FF]{2})")
 
-def clean(value):
-    return str(value or "").replace("\ufeff", "").replace("\u200b", "").strip()
 
-def blocked_name(name):
-    value = re.sub(r"[\s_-]+", "", clean(name).casefold())
-    return any(re.sub(r"[\s_-]+", "", x.casefold()) in value for x in BLOCKED_NAMES)
+# -------------------- HELPERS / PARSING --------------------
 
-def country_code_from_name(name):
-    text = clean(name).casefold()
-    m = FLAG_RE.search(text)
-    if m:
-        code = "".join(chr(ord(c) - 0x1F1E6 + ord("A")) for c in m.group(1))
-        if code in COUNTRIES:
-            return code
-    for alias, code in ALIASES.items():
-        if alias in text:
-            return code
-    for code in COUNTRIES:
-        if re.search(r"(?<![a-z])" + code.casefold() + r"(?![a-z])", text):
-            return code
-    return None
+def log(message):
+    print(message, file=sys.stderr, flush=True)
 
-def flag_for(code):
-    return COUNTRIES.get(code or "", ("Неизвестно", "🌐"))
 
-# ----------------------------- DOWNLOAD / BASE64 -----------------------------
-def b64decode_text(value):
-    value = clean(value).replace("-", "+").replace("_", "/")
+def decode_b64(value):
+    value = value.strip().replace("-", "+").replace("_", "/")
     value += "=" * (-len(value) % 4)
     return base64.b64decode(value).decode("utf-8", "ignore")
 
-def fetch(url):
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "UnlockSubGenerator/2.0"}
+
+def fetch_text(url):
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "Subscription-Builder/1.0"}
     )
-    with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as response:
-        raw = response.read(MAX_SOURCE_BYTES + 1)
-    if len(raw) > MAX_SOURCE_BYTES:
-        raise ValueError("источник больше 8 МБ")
+    with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as response:
+        raw = response.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise ValueError("source exceeds 8 MiB")
     return raw.decode("utf-8", "ignore")
 
-def extract_links(raw):
-    text = clean(raw)
+
+def extract_links(text):
+    text = text.replace("\ufeff", "").strip()
     if not any(s in text for s in SCHEMES):
         try:
-            decoded = b64decode_text(text)
+            decoded = decode_b64(text)
             if any(s in decoded for s in SCHEMES):
                 text = decoded
         except Exception:
             pass
-    result = []
-    for line in text.replace("\r", "\n").split("\n"):
-        line = line.strip()
-        if line.startswith(SCHEMES):
-            result.append(line)
-    return result
+    return [
+        line.strip() for line in text.replace("\r", "\n").split("\n")
+        if line.strip().startswith(SCHEMES)
+    ]
 
-# ----------------------------- PARSING -----------------------------
+
 def parse_link(link):
     try:
         if link.startswith("vmess://"):
-            payload = json.loads(b64decode_text(link[8:]))
+            payload = json.loads(decode_b64(link[8:]))
             host = str(payload["add"]).strip()
             port = int(payload["port"])
             return {
-                "proto": "vmess", "host": host, "port": port,
+                "protocol": "vmess", "host": host, "port": port,
                 "id": str(payload["id"]), "vmess": payload,
-                "q": {}, "name": clean(payload.get("ps", "")),
+                "query": {}, "source_name": str(payload.get("ps", "")),
             }
 
         parsed = urlparse.urlsplit(link)
-        query = {k: v[0] for k, v in urlparse.parse_qs(parsed.query).items()}
-        name = clean(urlparse.unquote(parsed.fragment))
+        query = {k: v[-1] for k, v in urlparse.parse_qs(parsed.query).items()}
+        name = urlparse.unquote(parsed.fragment or "")
+
+        if parsed.scheme.lower() == "vless":
+            if not parsed.hostname or not parsed.port or not parsed.username:
+                return None
+            return {
+                "protocol": "vless", "host": parsed.hostname,
+                "port": int(parsed.port), "id": urlparse.unquote(parsed.username),
+                "query": query, "source_name": name,
+            }
 
         if parsed.scheme.lower() == "ss":
             body = link[5:].split("#", 1)[0]
+            body = body.split("?", 1)[0]
             if "@" in body:
-                userinfo, endpoint = body.rsplit("@", 1)
+                user, endpoint = body.rsplit("@", 1)
                 try:
-                    decoded = b64decode_text(userinfo)
+                    decoded_user = decode_b64(user)
                 except Exception:
-                    decoded = urlparse.unquote(userinfo)
+                    decoded_user = urlparse.unquote(user)
             else:
-                decoded_all = b64decode_text(body.split("?", 1)[0])
-                decoded, endpoint = decoded_all.rsplit("@", 1)
-            method, password = decoded.split(":", 1)
-            endpoint = endpoint.split("?", 1)[0]
+                decoded = decode_b64(body)
+                decoded_user, endpoint = decoded.rsplit("@", 1)
+            method, password = decoded_user.split(":", 1)
             if endpoint.startswith("["):
-                host, port = endpoint[1:].split("]", 1)
-                port = port.lstrip(":")
+                host, rest = endpoint[1:].split("]", 1)
+                port = int(rest.lstrip(":"))
             else:
-                host, port = endpoint.rsplit(":", 1)
+                host, port_text = endpoint.rsplit(":", 1)
+                port = int(port_text)
             method = method.lower()
-            if method not in OK_SS:
+            if method not in SS_METHODS:
                 return None
             return {
-                "proto": "ss", "host": host, "port": int(port),
+                "protocol": "shadowsocks", "host": host, "port": port,
                 "method": method, "password": password,
-                "q": query, "name": name,
+                "query": query, "source_name": name,
             }
-
-        if parsed.scheme.lower() != "vless" or not parsed.hostname or not parsed.port:
-            return None
-        return {
-            "proto": "vless", "host": parsed.hostname,
-            "port": int(parsed.port),
-            "id": urlparse.unquote(parsed.username or ""),
-            "q": query, "name": name,
-        }
     except Exception:
         return None
+    return None
 
-def valid_server(server):
-    if not server or server.get("proto") not in ("vless", "vmess", "ss"):
-        return False
-    if not server.get("host") or blocked_name(server.get("name")):
-        return False
+
+def is_ip(host):
     try:
-        port = int(server.get("port", 0))
-        if not 1 <= port <= 65535:
-            return False
-    except (TypeError, ValueError):
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
         return False
-    if server["proto"] in ("vless", "vmess") and not server.get("id"):
-        return False
-    if server["proto"] == "ss" and not server.get("password"):
-        return False
-    q = server.get("q", {})
-    proto = server["proto"]
 
-    # Incy/Happ: обычный VLESS без TLS/REALITY не включаем.
-    # encryption=none является штатным значением VLESS; защиту канала
-    # обеспечивает именно TLS или REALITY в streamSettings.
+
+def valid_node(node):
+    if not node or node.get("protocol") not in ("vless", "vmess", "shadowsocks"):
+        return False
+    if not node.get("host") or not (1 <= int(node.get("port", 0)) <= 65535):
+        return False
+    name = node.get("source_name", "").casefold()
+    if any(word in name for word in BLOCKED_WORDS):
+        return False
+
+    proto = node["protocol"]
+    query = node.get("query", {})
     if proto == "vless":
-        security = (q.get("security") or "none").lower()
-        if security not in ("tls", "reality"):
+        security = query.get("security", "none").lower()
+        if security not in ("tls", "reality") or not node.get("id"):
             return False
         if security == "tls":
-            # TLS должен иметь SNI. Если он не указан явно, допустим
-            # hostname узла, который будет подставлен в stream_settings().
-            sni = q.get("sni") or (server["host"] if not re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", server["host"]) else "")
-            if not sni:
+            if not query.get("sni") and is_ip(node["host"]):
                 return False
         if security == "reality":
-            if not q.get("pbk") or not q.get("sni"):
+            if not query.get("pbk") or not query.get("sni"):
                 return False
-            if len(q.get("sid", "")) % 2 != 0:
+            if len(query.get("sid", "")) % 2:
                 return False
-
-    # VMess принимаем только с TLS, чтобы не добавлять открытые профили.
-    if proto == "vmess":
-        payload = server.get("vmess", {})
+    elif proto == "vmess":
+        payload = node.get("vmess", {})
         if str(payload.get("tls", "")).lower() not in ("tls", "true", "1"):
             return False
-
-    # Shadowsocks должен использовать реальный шифр, не "none".
-    if proto == "ss":
-        if server.get("method", "").lower() == "none":
+        if not node.get("id"):
+            return False
+    elif proto == "shadowsocks":
+        if not node.get("password") or node.get("method") not in SS_METHODS:
             return False
     return True
 
-def server_key(server):
-    q = server.get("q", {})
+
+def node_key(node):
+    q = node.get("query", {})
     return (
-        server["proto"], server["host"].lower(), int(server["port"]),
-        server.get("id") or server.get("password"),
-        q.get("security", ""), q.get("sni", ""), q.get("pbk", ""),
-        q.get("sid", ""), q.get("type", ""), q.get("path", ""),
+        node["protocol"], node["host"].lower(), node["port"],
+        node.get("id") or node.get("password"), q.get("security"),
+        q.get("sni"), q.get("pbk"), q.get("sid"), q.get("type"),
+        q.get("path"), q.get("serviceName"),
     )
 
-# ----------------------------- COLLECT -----------------------------
-def collect():
+
+# -------------------- COLLECT / TCP PRE-FILTER --------------------
+
+def collect_nodes():
     unique = {}
-    for source_name, (url, whitelist) in SOURCES.items():
-        print(f"[SOURCE] {source_name}", file=sys.stderr)
+    for source, (url, whitelist) in SOURCES.items():
+        log(f"[SOURCE] {source}")
         try:
-            links = extract_links(fetch(url))
+            links = extract_links(fetch_text(url))
         except Exception as exc:
-            print(f"  источник пропущен: {exc}", file=sys.stderr)
+            log(f"  skipped: {exc}")
             continue
-        accepted = 0
+        count = 0
         for link in links:
-            server = parse_link(link)
-            if not valid_server(server):
+            node = parse_link(link)
+            if not valid_node(node):
                 continue
-            key = server_key(server)
-            if key in unique:
-                unique[key]["sources"].add(source_name)
-                unique[key]["wl"] = unique[key]["wl"] or whitelist
-            else:
-                server["sources"] = {source_name}
-                server["wl"] = bool(whitelist)
-                unique[key] = server
-                accepted += 1
-        print(f"  подходящих ссылок: {accepted}", file=sys.stderr)
-    nodes = list(unique.values())
-    print(f"[COLLECT] уникальных узлов: {len(nodes)}", file=sys.stderr)
-    return nodes
+            key = node_key(node)
+            if key not in unique:
+                node["sources"] = set()
+                node["whitelist"] = False
+                unique[key] = node
+                count += 1
+            unique[key]["sources"].add(source)
+            unique[key]["whitelist"] |= whitelist
+        log(f"  accepted: {count}")
+    log(f"[COLLECT] unique nodes: {len(unique)}")
+    return list(unique.values())
 
-# ----------------------------- TCP CHECK / LATENCY -----------------------------
-def resolve_host(host):
-    try:
-        ipaddress.ip_address(host)
-        return host
-    except ValueError:
-        try:
-            return socket.gethostbyname(host)
-        except OSError:
-            return None
 
-def tcp_probe(server):
-    host, port = server["host"], int(server["port"])
-    started = time.perf_counter()
+def tcp_check(node):
+    started = time.monotonic()
     try:
-        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        addresses = socket.getaddrinfo(
+            node["host"], node["port"], type=socket.SOCK_STREAM
+        )
+        for family, socktype, proto, _, address in addresses:
+            with socket.socket(family, socktype, proto) as sock:
+                sock.settimeout(CONNECT_TIMEOUT)
+                if sock.connect_ex(address) == 0:
+                    node["tcp_ms"] = round((time.monotonic() - started) * 1000, 1)
+                    return node
     except OSError:
-        return None
-    best = None
-    for family, socktype, proto, _, address in addresses:
-        sock = None
-        try:
-            sock = socket.socket(family, socktype, proto)
-            sock.settimeout(CONNECT_TIMEOUT)
-            if sock.connect_ex(address) == 0:
-                ms = (time.perf_counter() - started) * 1000
-                best = ms if best is None else min(best, ms)
-                break
-        except OSError:
-            pass
-        finally:
-            if sock:
-                sock.close()
-    if best is None:
-        return None
-    server["_tcp_ms"] = round(best, 1)
-    server["_ip"] = resolve_host(host)
-    return server
+        pass
+    return None
 
-def filter_reachable(nodes):
-    print(f"[CHECK] проверяю TCP-доступность {len(nodes)} узлов", file=sys.stderr)
+
+def tcp_filter(nodes):
+    log(f"[TCP] checking {len(nodes)} candidates")
     good = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = [pool.submit(tcp_probe, node) for node in nodes]
-        for index, future in enumerate(concurrent.futures.as_completed(futures), 1):
+        futures = [pool.submit(tcp_check, n) for n in nodes]
+        for future in concurrent.futures.as_completed(futures):
             try:
                 result = future.result()
                 if result:
                     good.append(result)
             except Exception:
                 pass
-            if index % 50 == 0:
-                print(f"  проверено {index}/{len(nodes)}", file=sys.stderr)
-    good.sort(key=lambda x: x.get("_tcp_ms", 999999))
-    print(f"[CHECK] доступно {len(good)} из {len(nodes)}", file=sys.stderr)
+    good.sort(key=lambda n: n.get("tcp_ms", 999999))
+    log(f"[TCP] reachable: {len(good)}")
     return good
 
-# ----------------------------- GEOIP / FLAGS -----------------------------
-def enrich_countries(nodes):
-    # Сначала берём страну из имени узла, затем определяем её по публичному IP.
-    unknown_ips = []
+
+# -------------------- COUNTRY FLAGS --------------------
+
+def country_from_name(name):
+    match = FLAG_RE.search(name or "")
+    if match:
+        code = "".join(chr(ord(c) - 0x1F1E6 + 65) for c in match.group(1))
+        if code in COUNTRIES:
+            return code
+    low = (name or "").casefold()
+    for alias, code in ALIASES.items():
+        if alias in low:
+            return code
+    for code in COUNTRIES:
+        if re.search(r"(?<![A-Z])" + code + r"(?![A-Z])", (name or "").upper()):
+            return code
+    return None
+
+
+def enrich_geo(nodes):
+    unknown = []
     for node in nodes:
-        code = country_code_from_name(node.get("name", ""))
+        code = country_from_name(node.get("source_name", ""))
         node["country_code"] = code
-        if not code and node.get("_ip"):
-            unknown_ips.append(node["_ip"])
-    unique_ips = list(dict.fromkeys(unknown_ips))
-    # ip-api batch: максимум 100 адресов на запрос. Если сервис недоступен,
-    # сервер остаётся с нейтральным флагом 🌐, без выдуманной страны.
-    for offset in range(0, len(unique_ips), 100):
-        batch = unique_ips[offset:offset + 100]
+        if not code:
+            try:
+                node["ip"] = socket.gethostbyname(node["host"])
+                unknown.append(node["ip"])
+            except OSError:
+                node["ip"] = None
+    ips = list(dict.fromkeys(ip for ip in unknown if ip))
+    for offset in range(0, len(ips), 100):
+        batch = ips[offset:offset + 100]
         payload = json.dumps([
-            {"query": ip, "fields": "status,countryCode,query"}
-            for ip in batch
-        ]).encode("utf-8")
+            {"query": ip, "fields": "status,countryCode,query"} for ip in batch
+        ]).encode()
         request = urllib.request.Request(
-            "http://ip-api.com/batch",
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": "UnlockSubGenerator/2.0",
-            },
+            "http://ip-api.com/batch", data=payload,
+            headers={"Content-Type": "application/json"},
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=12) as response:
-                rows = json.loads(response.read().decode("utf-8", "ignore"))
-            by_ip = {
-                row.get("query"): row.get("countryCode")
+            with urllib.request.urlopen(request, timeout=10) as response:
+                rows = json.loads(response.read().decode())
+            mapping = {
+                row["query"]: row["countryCode"]
                 for row in rows
-                if row.get("status") == "success" and row.get("countryCode") in COUNTRIES
+                if row.get("status") == "success"
+                and row.get("countryCode") in COUNTRIES
             }
             for node in nodes:
-                if not node.get("country_code") and node.get("_ip") in by_ip:
-                    node["country_code"] = by_ip[node["_ip"]]
+                if not node.get("country_code"):
+                    node["country_code"] = mapping.get(node.get("ip"))
         except Exception as exc:
-            print(f"[GEO] геолокация недоступна, использую названия: {exc}", file=sys.stderr)
+            log(f"[GEO] lookup unavailable: {exc}")
             break
     for node in nodes:
         node["country_code"] = node.get("country_code") or "UN"
     return nodes
 
-# ----------------------------- SELECTION -----------------------------
-def source_priority(server):
-    indexes = [SOURCE_ORDER.index(s) for s in server.get("sources", ()) if s in SOURCE_ORDER]
-    return min(indexes) if indexes else len(SOURCE_ORDER)
 
-def choose(nodes, size):
-    # Сортировка по latency, при равенстве — предпочтение проверенных источников.
-    eligible = [n for n in nodes if valid_server(n)]
-    eligible.sort(key=lambda n: (
-        n.get("_tcp_ms", 999999),
-        source_priority(n),
-        0 if n["proto"] == "vless" and n.get("q", {}).get("security") == "reality" else 1,
-    ))
-    # Сохраняем разнообразие источников: не более 5 узлов от одного feed,
-    # пока есть альтернативы. Потом добираем лучшие оставшиеся.
-    result, used = [], set()
-    counts = {}
-    for node in eligible:
-        if len(result) >= size:
-            break
-        src = min(node.get("sources", {"unknown"}), key=lambda s: SOURCE_ORDER.index(s) if s in SOURCE_ORDER else 999)
-        if counts.get(src, 0) >= 5:
-            continue
-        key = server_key(node)
-        if key not in used:
-            result.append(node)
-            used.add(key)
-            counts[src] = counts.get(src, 0) + 1
-    if len(result) < size:
-        for node in eligible:
-            if len(result) >= size:
-                break
-            key = server_key(node)
-            if key not in used:
-                result.append(node)
-                used.add(key)
-    return result
+# -------------------- XRAY PROFILE GENERATION --------------------
 
-# ----------------------------- Xray CONFIG BUILD -----------------------------
-PRIVATE_NETWORKS = [
+PRIVATE_IPS = [
     "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
     "127.0.0.0/8", "169.254.0.0/16", "::1/128", "fc00::/7", "fe80::/10",
 ]
 
-def stream_settings(server):
-    q = server.get("q", {})
+
+def stream_settings(node):
+    q = node.get("query", {})
     network = q.get("type", "tcp") or "tcp"
     network = {"raw": "tcp", "h2": "http", "splithttp": "xhttp"}.get(network, network)
     security = q.get("security", "none") or "none"
     result = {"network": network, "security": security}
+
     if security == "tls":
         tls = {
-            "serverName": q.get("sni") or q.get("host") or server["host"],
-            "allowInsecure": q.get("allowInsecure") in ("1", "true") or q.get("insecure") in ("1", "true"),
+            "serverName": q.get("sni") or q.get("host") or node["host"],
+            "allowInsecure": q.get("allowInsecure") in ("1", "true"),
         }
         if q.get("fp"):
             tls["fingerprint"] = q["fp"]
@@ -519,6 +417,7 @@ def stream_settings(server):
             "shortId": q.get("sid", ""),
             "spiderX": urlparse.unquote(q.get("spx", "")),
         }
+
     if network == "ws":
         result["wsSettings"] = {
             "path": urlparse.unquote(q.get("path", "/")),
@@ -526,7 +425,7 @@ def stream_settings(server):
         }
     elif network == "grpc":
         result["grpcSettings"] = {
-            "serviceName": urlparse.unquote(q.get("serviceName", "")),
+            "serviceName": urlparse.unquote(q.get("serviceName", q.get("path", ""))),
             "multiMode": q.get("mode") == "multi",
         }
     elif network == "xhttp":
@@ -542,84 +441,100 @@ def stream_settings(server):
         }
     return result
 
-def make_outbound(server, tag):
-    proto, q = server["proto"], server.get("q", {})
+
+def make_outbound(node, tag):
+    proto = node["protocol"]
+    q = node.get("query", {})
     if proto == "vless":
-        user = {"id": server["id"], "encryption": q.get("encryption", "none") or "none"}
+        user = {"id": node["id"], "encryption": q.get("encryption", "none") or "none"}
         if q.get("flow"):
             user["flow"] = q["flow"]
         return {
             "tag": tag, "protocol": "vless",
             "settings": {"vnext": [{
-                "address": server["host"], "port": int(server["port"]), "users": [user],
+                "address": node["host"], "port": node["port"], "users": [user],
             }]},
-            "streamSettings": stream_settings(server),
+            "streamSettings": stream_settings(node),
         }
     if proto == "vmess":
-        data = server["vmess"]
+        data = node["vmess"]
         vmq = {
             "type": data.get("net", "tcp"),
-            "security": "tls" if data.get("tls") in ("tls", True) else "none",
+            "security": "tls",
             "sni": data.get("sni") or data.get("host", ""),
             "host": data.get("host", ""),
             "path": data.get("path", "/"),
             "serviceName": data.get("path", ""),
+            "fp": data.get("fp", ""),
         }
-        if data.get("alpn"):
-            vmq["alpn"] = data["alpn"]
-        if data.get("fp"):
-            vmq["fp"] = data["fp"]
         return {
             "tag": tag, "protocol": "vmess",
             "settings": {"vnext": [{
-                "address": server["host"], "port": int(server["port"]),
+                "address": node["host"], "port": node["port"],
                 "users": [{
-                    "id": server["id"],
+                    "id": node["id"],
                     "alterId": int(data.get("aid", 0) or 0),
                     "security": data.get("scy", "auto") or "auto",
                 }],
             }]},
-            "streamSettings": stream_settings(dict(server, q=vmq)),
+            "streamSettings": stream_settings(dict(node, query=vmq)),
         }
-    if proto == "ss":
+    if proto == "shadowsocks":
         return {
             "tag": tag, "protocol": "shadowsocks",
             "settings": {"servers": [{
-                "address": server["host"], "port": int(server["port"]),
-                "method": server["method"], "password": server["password"],
+                "address": node["host"], "port": node["port"],
+                "method": node["method"], "password": node["password"],
             }]},
         }
-    raise ValueError("unsupported protocol")
+    raise ValueError("unsupported protocol: " + proto)
 
-def make_inbounds():
-    return [
-        {
-            "tag": "socks-in", "protocol": "socks", "listen": "127.0.0.1",
-            "port": 10808, "settings": {"udp": True},
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+
+def base_config(remarks, outbounds, route_tag):
+    return {
+        "remarks": remarks,
+        "log": {"loglevel": "warning"},
+        "inbounds": [{
+            "tag": "probe-socks",
+            "listen": "127.0.0.1",
+            "port": 10808,
+            "protocol": "socks",
+            "settings": {"auth": "noauth", "udp": False},
+        }],
+        "outbounds": outbounds,
+        "routing": {
+            "domainStrategy": "AsIs",
+            "rules": [{
+                "type": "field", "inboundTag": ["probe-socks"],
+                "outboundTag": route_tag,
+            }],
         },
-        {"tag": "http-in", "protocol": "http", "listen": "127.0.0.1", "port": 10809},
-    ]
+    }
 
-def auto_config(title, group):
-    if not group:
-        raise ValueError("Пустая группа автоподбора: " + title)
-    tags = [f"node-{i:03d}" for i in range(1, len(group) + 1)]
-    outbounds = [make_outbound(node, tag) for node, tag in zip(group, tags)]
+
+def auto_config(remarks, nodes):
+    if not nodes:
+        raise RuntimeError("empty auto group: " + remarks)
+    tags = [f"node-{i:03d}" for i in range(len(nodes))]
+    outbounds = [make_outbound(n, tag) for n, tag in zip(nodes, tags)]
     outbounds.extend([
         {"tag": "direct", "protocol": "freedom"},
         {"tag": "block", "protocol": "blackhole"},
     ])
-    return {
-        "remarks": title,
-        "description": SUBSCRIPTION_DESCRIPTION,
+    config = {
+        "remarks": remarks,
         "log": {"loglevel": "warning"},
-        "inbounds": make_inbounds(),
+        "inbounds": [{
+            "tag": "socks-in", "listen": "127.0.0.1",
+            "port": 10808, "protocol": "socks",
+            "settings": {"auth": "noauth", "udp": True},
+            "sniffing": {"enabled": True, "destOverride": ["http", "tls"]},
+        }],
         "outbounds": outbounds,
         "routing": {
             "domainStrategy": "IPIfNonMatch",
             "rules": [
-                {"type": "field", "ip": PRIVATE_NETWORKS, "outboundTag": "direct"},
+                {"type": "field", "ip": PRIVATE_IPS, "outboundTag": "direct"},
                 {"type": "field", "network": "tcp,udp", "balancerTag": "auto"},
             ],
             "balancers": [{
@@ -627,151 +542,371 @@ def auto_config(title, group):
                 "strategy": {"type": "leastPing"},
             }],
         },
-        "burstObservatory": {
+        "observatory": {
             "subjectSelector": tags,
-            "pingConfig": {
-                "destination": PROBE_URL,
-                "connectivity": PROBE_URL,
-                "interval": "1m",
-                "sampling": 3,
-                "timeout": "5s",
-            },
-        },
-        "stats": {},
-    }
-
-def single_config(title, server):
-    return {
-        "remarks": title,
-        "description": SUBSCRIPTION_DESCRIPTION,
-        "log": {"loglevel": "warning"},
-        "inbounds": make_inbounds(),
-        "outbounds": [
-            make_outbound(server, "proxy"),
-            {"tag": "direct", "protocol": "freedom"},
-        ],
-        "routing": {
-            "rules": [
-                {"type": "field", "ip": PRIVATE_NETWORKS, "outboundTag": "direct"},
-                {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"},
-            ],
+            "probeURL": "https://www.gstatic.com/generate_204",
+            "probeInterval": "1m",
+            "enableConcurrency": True,
         },
     }
+    return config
 
-# ----------------------------- TITLES / OUTPUT -----------------------------
-def server_title(server, counters):
-    code = server.get("country_code", "UN")
-    country, flag = flag_for(code)
-    wl = bool(server.get("wl"))
-    key = (code, wl)
+
+def single_config(remarks, node):
+    outbounds = [
+        make_outbound(node, "proxy"),
+        {"tag": "direct", "protocol": "freedom"},
+    ]
+    config = base_config(remarks, outbounds, "proxy")
+    config["routing"]["rules"].insert(
+        0, {"type": "field", "ip": PRIVATE_IPS, "outboundTag": "direct"}
+    )
+    config["inbounds"][0]["port"] = 10808
+    return config
+
+
+# -------------------- END-TO-END CHECK --------------------
+
+def recv_exact(sock, count):
+    data = b""
+    while len(data) < count:
+        part = sock.recv(count - len(data))
+        if not part:
+            raise OSError("SOCKS connection closed")
+        data += part
+    return data
+
+
+def https_through_socks(port, host, path):
+    raw = socket.create_connection(("127.0.0.1", port), timeout=E2E_TIMEOUT)
+    try:
+        raw.settimeout(E2E_TIMEOUT)
+        raw.sendall(b"\x05\x01\x00")
+        if recv_exact(raw, 2) != b"\x05\x00":
+            return False
+        host_bytes = host.encode("idna")
+        raw.sendall(
+            b"\x05\x01\x00\x03" + bytes([len(host_bytes)])
+            + host_bytes + (443).to_bytes(2, "big")
+        )
+        reply = recv_exact(raw, 4)
+        if reply[1] != 0:
+            return False
+        if reply[3] == 1:
+            recv_exact(raw, 4)
+        elif reply[3] == 3:
+            recv_exact(raw, recv_exact(raw, 1)[0])
+        elif reply[3] == 4:
+            recv_exact(raw, 16)
+        else:
+            return False
+        recv_exact(raw, 2)
+        context = ssl.create_default_context()
+        with context.wrap_socket(raw, server_hostname=host) as tls:
+            request = (
+                f"GET {path} HTTP/1.1\r\nHost: {host}\r\n"
+                "User-Agent: Subscription-Health-Check/1.0\r\n"
+                "Connection: close\r\n\r\n"
+            )
+            tls.sendall(request.encode("ascii"))
+            status = tls.recv(512).split(b"\r\n", 1)[0]
+            return b" 200 " in status or b" 204 " in status
+    except (OSError, ssl.SSLError, ValueError):
+        return False
+    finally:
+        try:
+            raw.close()
+        except OSError:
+            pass
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def xray_path():
+    path = shutil.which(XRAY_BIN) if os.path.sep not in XRAY_BIN else XRAY_BIN
+    if not path or not os.path.isfile(path):
+        raise RuntimeError(
+            "Xray Core не найден. Установи Xray в GitHub Actions; "
+            "публиковать узлы после одной TCP-проверки нельзя."
+        )
+    return path
+
+
+def test_node(node):
+    binary = xray_path()
+    port = free_port()
+    config = base_config(
+        "single-node-test",
+        [make_outbound(node, "proxy"), {"tag": "direct", "protocol": "freedom"}],
+        "proxy",
+    )
+    config["inbounds"][0]["port"] = port
+    config["routing"]["rules"].insert(
+        0, {"type": "field", "ip": PRIVATE_IPS, "outboundTag": "direct"}
+    )
+
+    config_file = None
+    process = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".json", delete=False
+        ) as file:
+            json.dump(config, file)
+            config_file = file.name
+        process = subprocess.Popen(
+            [binary, "run", "-c", config_file],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                return False
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            return False
+
+        # Два независимых HTTPS endpoint. Достаточно одного успешного ответа.
+        for host, path in PROBES:
+            if https_through_socks(port, host, path):
+                return True
+        return False
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    finally:
+        if process:
+            process.terminate()
+            try:
+                process.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=1)
+        if config_file and os.path.exists(config_file):
+            os.remove(config_file)
+
+
+def validate_json_with_xray(configs):
+    binary = xray_path()
+    for index, config in enumerate(configs, 1):
+        path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".json", delete=False
+            ) as file:
+                json.dump(config, file)
+                path = file.name
+            result = subprocess.run(
+                [binary, "run", "-test", "-c", path],
+                capture_output=True, text=True, timeout=XRAY_TIMEOUT,
+            )
+            if result.returncode:
+                message = (result.stderr or result.stdout)[-1500:]
+                raise RuntimeError(f"Xray rejected profile {index}: {message}")
+        finally:
+            if path and os.path.exists(path):
+                os.remove(path)
+
+
+def e2e_filter(nodes, label):
+    xray_path()
+    candidates = sorted(nodes, key=lambda n: n.get("tcp_ms", 999999))
+    candidates = candidates[:MAX_CANDIDATES_PER_GROUP]
+    log(f"[E2E] {label}: testing {len(candidates)} nodes through Xray")
+    good = []
+    for index, node in enumerate(candidates, 1):
+        if test_node(node):
+            node["e2e_ok"] = True
+            good.append(node)
+            log(f"  [OK] {index}/{len(candidates)} {node['host']}:{node['port']}")
+        else:
+            log(f"  [FAIL] {index}/{len(candidates)} {node['host']}:{node['port']}")
+    log(f"[E2E] {label}: {len(good)} passed")
+    return good
+
+
+# -------------------- SELECTION / TITLES / OUTPUT --------------------
+
+def choose(nodes, limit):
+    nodes = sorted(
+        nodes,
+        key=lambda n: (
+            n.get("tcp_ms", 999999),
+            0 if n["protocol"] == "vless"
+            and n.get("query", {}).get("security") == "reality" else 1,
+        ),
+    )
+    chosen = []
+    source_counts = {}
+    used = set()
+    for node in nodes:
+        if len(chosen) >= limit:
+            break
+        source = sorted(node.get("sources", []))[0] if node.get("sources") else "unknown"
+        if source_counts.get(source, 0) >= 5:
+            continue
+        key = node_key(node)
+        if key not in used:
+            chosen.append(node)
+            used.add(key)
+            source_counts[source] = source_counts.get(source, 0) + 1
+    for node in nodes:
+        if len(chosen) >= limit:
+            break
+        key = node_key(node)
+        if key not in used:
+            chosen.append(node)
+            used.add(key)
+    return chosen
+
+
+def flag_and_country(node):
+    code = node.get("country_code", "UN")
+    return COUNTRIES.get(code, ("Неизвестно", "🌐"))
+
+
+def single_title(node, counters):
+    country, flag = flag_and_country(node)
+    key = (node.get("country_code", "UN"), node.get("whitelist", False))
     counters[key] = counters.get(key, 0) + 1
-    title = f"UnlockVPN • {flag} {country}-{counters[key]}"
-    if wl:
+    title = f"{flag} {country}-{counters[key]}"
+    if node.get("whitelist"):
         title += " - 🏳️ Белые списки"
     return title
 
+
 def validate_output(configs):
     if len(configs) < 3:
-        raise RuntimeError("Слишком мало конфигураций, старый файл не заменён")
+        raise RuntimeError("Слишком мало профилей; старый файл не будет заменён")
     if "белые списки" not in configs[0]["remarks"].casefold():
-        raise RuntimeError("Первым должен идти автоподбор белых списков")
+        raise RuntimeError("Первый профиль должен быть автоподбором белых списков")
     if "обычный" not in configs[1]["remarks"].casefold():
-        raise RuntimeError("Вторым должен идти обычный автоподбор")
+        raise RuntimeError("Второй профиль должен быть обычным автоподбором")
     for config in configs:
-        if blocked_name(config.get("remarks", "")):
-            raise RuntimeError("Найдено запрещённое имя в выдаче")
         for outbound in config.get("outbounds", []):
             if outbound.get("protocol") not in (
                 "vless", "vmess", "shadowsocks", "freedom", "blackhole"
             ):
-                raise RuntimeError("Недопустимый протокол в результате")
+                raise RuntimeError("Запрещённый протокол в результирующем JSON")
 
-def save_output(configs):
-    content = json.dumps(configs, ensure_ascii=False, separators=(",", ":"))
-    json.loads(content)
-    folder = os.path.dirname(OUTPUT_FILE) or "."
+
+def atomic_write(path, content):
+    folder = os.path.dirname(path) or "."
     temp_path = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".tmp",
-            prefix="unlock-sub-", dir=folder, delete=False,
+            mode="w", encoding="utf-8", dir=folder,
+            prefix=".subscription-", suffix=".tmp", delete=False,
         ) as file:
             file.write(content)
             temp_path = file.name
-        os.replace(temp_path, OUTPUT_FILE)
+        os.replace(temp_path, path)
         temp_path = None
     finally:
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
 
-# ----------------------------- MAIN -----------------------------
+
+# -------------------- MAIN --------------------
+
 def main():
     started = time.time()
-    print("=== UNLOCK SUB GENERATOR 2.0 ===", file=sys.stderr)
-    nodes = collect()
+    log("=== SUBSCRIPTION BUILDER ===")
+    nodes = collect_nodes()
     if not nodes:
-        raise RuntimeError("Не удалось загрузить конфигурации")
-    reachable = filter_reachable(nodes)
+        raise RuntimeError("Источники не вернули подходящих серверов")
+
+    reachable = tcp_filter(nodes)
     if not reachable:
-        raise RuntimeError("Нет доступных TCP-узлов. Предыдущая подписка сохранена.")
-    reachable = enrich_countries(reachable)
+        raise RuntimeError("Нет TCP-доступных узлов. Старый JSON сохранён")
 
-    white = [node for node in reachable if node.get("wl")]
-    ordinary = [node for node in reachable if not node.get("wl")]
-    white_group = choose(white, AUTO_SIZE)
-    ordinary_group = choose(ordinary, AUTO_SIZE)
-    if not white_group:
-        raise RuntimeError("Нет доступных серверов белых списков. Старый файл сохранён.")
-    if not ordinary_group:
-        raise RuntimeError("Нет доступных обычных серверов. Старый файл сохранён.")
+    whitelist_candidates = [n for n in reachable if n["whitelist"]]
+    ordinary_candidates = [n for n in reachable if not n["whitelist"]]
 
-    print(f"[AUTO] whitelist={len(white_group)}, ordinary={len(ordinary_group)}", file=sys.stderr)
+    whitelist_good = e2e_filter(whitelist_candidates, "whitelist")
+    ordinary_good = e2e_filter(ordinary_candidates, "ordinary")
+
+    if not whitelist_good:
+        raise RuntimeError(
+            "Нет ни одного узла белых списков, прошедшего Xray + HTTPS. "
+            "Публикация отменена, старый файл сохранён."
+        )
+    if not ordinary_good:
+        raise RuntimeError(
+            "Нет ни одного обычного узла, прошедшего Xray + HTTPS. "
+            "Публикация отменена, старый файл сохранён."
+        )
+
+    all_good = enrich_geo(whitelist_good + ordinary_good)
+    whitelist_good = [n for n in all_good if n["whitelist"]]
+    ordinary_good = [n for n in all_good if not n["whitelist"]]
+
+    whitelist_group = choose(whitelist_good, AUTO_SIZE)
+    ordinary_group = choose(ordinary_good, AUTO_SIZE)
+    if not whitelist_group or not ordinary_group:
+        raise RuntimeError("Недостаточно проверенных серверов для двух автоподборов")
+
     output = [
-        auto_config(f"UnlockVPN • Автоподбор белые списки ({len(white_group)})", white_group),
-        auto_config(f"UnlockVPN • Автоподбор обычный ({len(ordinary_group)})", ordinary_group),
+        auto_config(
+            f"Автоподбор - Белые списки ({len(whitelist_group)})",
+            whitelist_group,
+        ),
+        auto_config(
+            f"Автоподбор - Обычный ({len(ordinary_group)})",
+            ordinary_group,
+        ),
     ]
 
-    selected, selected_keys = [], set()
-    for node in white_group + ordinary_group:
-        key = server_key(node)
-        if key not in selected_keys:
-            selected_keys.add(key)
+    selected = []
+    used = set()
+    for node in whitelist_group + ordinary_group:
+        key = node_key(node)
+        if key not in used:
             selected.append(node)
-    remaining = [node for node in reachable if server_key(node) not in selected_keys]
-    for node in choose(remaining, LIST_SIZE):
-        if len(selected) >= LIST_SIZE:
+            used.add(key)
+
+    extras = [
+        n for n in all_good
+        if node_key(n) not in used
+    ]
+    for node in choose(extras, MAX_SINGLE_PROFILES):
+        if len(selected) >= MAX_SINGLE_PROFILES:
             break
-        key = server_key(node)
-        if key not in selected_keys:
-            selected_keys.add(key)
-            selected.append(node)
+        selected.append(node)
+        used.add(node_key(node))
 
     counters = {}
     for node in selected:
-        output.append(single_config(server_title(node, counters), node))
+        output.append(single_config(single_title(node, counters), node))
 
     validate_output(output)
-    save_output(output)
-    with open("subscription-info.txt", "w", encoding="utf-8") as info:
-        info.write(
-            "UnlockVPN | Подписка для Incy / Happ\n"
-            "Описание: подбор проверенных бесплатных узлов с TLS/REALITY "
-            "и автоматическим выбором по задержке.\n"
-            "В подписке два профиля автоподбора: белые списки и обычные серверы.\n"
-            "Публичные бесплатные узлы могут временно становиться недоступными.\n"
-        )
-    print(
-        f"[DONE] профилей={len(output)}; отдельных={len(selected)}; "
-        f"время={time.time() - started:.1f}s; файл={OUTPUT_FILE}",
-        file=sys.stderr,
+    validate_json_with_xray(output)
+
+    serialized = json.dumps(output, ensure_ascii=False, separators=(",", ":"))
+    json.loads(serialized)
+    atomic_write(OUTPUT_FILE, serialized)
+    atomic_write(INFO_FILE, SUBSCRIPTION_NAME + "\n" + SUBSCRIPTION_DESCRIPTION + "\n")
+
+    log(
+        f"[DONE] profiles={len(output)}, single={len(selected)}, "
+        f"whitelist_ok={len(whitelist_good)}, ordinary_ok={len(ordinary_good)}, "
+        f"elapsed={time.time() - started:.1f}s"
     )
+
 
 if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("Сборка отменена", file=sys.stderr)
+        log("Build cancelled")
         sys.exit(1)
-    except Exception as error:
-        print(f"ОШИБКА СБОРКИ: {error}", file=sys.stderr)
+    except Exception as exc:
+        log(f"BUILD ERROR: {exc}")
         sys.exit(1)
