@@ -79,6 +79,12 @@ MAX_WORKERS = 48
 FETCH_TIMEOUT = 20
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 OUTPUT_FILE = "unlock-incy-sub.json"
+SUBSCRIPTION_NAME = "UnlockVPN | Incy / Happ"
+SUBSCRIPTION_DESCRIPTION = (
+    "Бесплатная подписка с автоматическим выбором доступных узлов. "
+    "Включает отдельный автоподбор для белых списков и обычного подключения. "
+    "В каталог попадают только защищённые TLS/REALITY или шифрованные профили."
+)
 PROBE_URL = "https://www.gstatic.com/generate_204"
 
 SCHEMES = ("vless://", "vmess://", "ss://")
@@ -272,8 +278,36 @@ def valid_server(server):
     if server["proto"] == "ss" and not server.get("password"):
         return False
     q = server.get("q", {})
-    if server["proto"] == "vless" and q.get("security") == "reality":
-        if not q.get("pbk") or not q.get("sni"):
+    proto = server["proto"]
+
+    # Incy/Happ: обычный VLESS без TLS/REALITY не включаем.
+    # encryption=none является штатным значением VLESS; защиту канала
+    # обеспечивает именно TLS или REALITY в streamSettings.
+    if proto == "vless":
+        security = (q.get("security") or "none").lower()
+        if security not in ("tls", "reality"):
+            return False
+        if security == "tls":
+            # TLS должен иметь SNI. Если он не указан явно, допустим
+            # hostname узла, который будет подставлен в stream_settings().
+            sni = q.get("sni") or (server["host"] if not re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", server["host"]) else "")
+            if not sni:
+                return False
+        if security == "reality":
+            if not q.get("pbk") or not q.get("sni"):
+                return False
+            if len(q.get("sid", "")) % 2 != 0:
+                return False
+
+    # VMess принимаем только с TLS, чтобы не добавлять открытые профили.
+    if proto == "vmess":
+        payload = server.get("vmess", {})
+        if str(payload.get("tls", "")).lower() not in ("tls", "true", "1"):
+            return False
+
+    # Shadowsocks должен использовать реальный шифр, не "none".
+    if proto == "ss":
+        if server.get("method", "").lower() == "none":
             return False
     return True
 
@@ -578,6 +612,7 @@ def auto_config(title, group):
     ])
     return {
         "remarks": title,
+        "description": SUBSCRIPTION_DESCRIPTION,
         "log": {"loglevel": "warning"},
         "inbounds": make_inbounds(),
         "outbounds": outbounds,
@@ -608,6 +643,7 @@ def auto_config(title, group):
 def single_config(title, server):
     return {
         "remarks": title,
+        "description": SUBSCRIPTION_DESCRIPTION,
         "log": {"loglevel": "warning"},
         "inbounds": make_inbounds(),
         "outbounds": [
@@ -629,7 +665,7 @@ def server_title(server, counters):
     wl = bool(server.get("wl"))
     key = (code, wl)
     counters[key] = counters.get(key, 0) + 1
-    title = f"{flag} {country}-{counters[key]}"
+    title = f"UnlockVPN • {flag} {country}-{counters[key]}"
     if wl:
         title += " - 🏳️ Белые списки"
     return title
@@ -691,8 +727,8 @@ def main():
 
     print(f"[AUTO] whitelist={len(white_group)}, ordinary={len(ordinary_group)}", file=sys.stderr)
     output = [
-        auto_config(f"Автоподбор - Белые списки ({len(white_group)})", white_group),
-        auto_config(f"Автоподбор - Обычный ({len(ordinary_group)})", ordinary_group),
+        auto_config(f"UnlockVPN • Автоподбор белые списки ({len(white_group)})", white_group),
+        auto_config(f"UnlockVPN • Автоподбор обычный ({len(ordinary_group)})", ordinary_group),
     ]
 
     selected, selected_keys = [], set()
@@ -716,6 +752,14 @@ def main():
 
     validate_output(output)
     save_output(output)
+    with open("subscription-info.txt", "w", encoding="utf-8") as info:
+        info.write(
+            "UnlockVPN | Подписка для Incy / Happ\n"
+            "Описание: подбор проверенных бесплатных узлов с TLS/REALITY "
+            "и автоматическим выбором по задержке.\n"
+            "В подписке два профиля автоподбора: белые списки и обычные серверы.\n"
+            "Публичные бесплатные узлы могут временно становиться недоступными.\n"
+        )
     print(
         f"[DONE] профилей={len(output)}; отдельных={len(selected)}; "
         f"время={time.time() - started:.1f}s; файл={OUTPUT_FILE}",
